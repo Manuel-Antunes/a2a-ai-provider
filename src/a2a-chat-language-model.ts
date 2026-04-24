@@ -1,64 +1,91 @@
-import { Message, MessageSendParams, SendMessageResponse, SendMessageSuccessResponse, Task, TaskArtifactUpdateEvent, TaskStatusUpdateEvent, FilePart, TextPart, Part } from '@a2a-js/sdk';
+import type {
+  FilePart,
+  Message,
+  MessageSendParams,
+  Part,
+  SendMessageResponse,
+  SendMessageSuccessResponse,
+  Task,
+  TaskArtifactUpdateEvent,
+  TaskStatusUpdateEvent,
+  TextPart,
+} from "@a2a-js/sdk";
 import { A2AClient } from "@a2a-js/sdk/client";
-
 import {
-  LanguageModelV2, LanguageModelV2CallOptions, LanguageModelV2Prompt, LanguageModelV2Content, LanguageModelV2CallWarning,
-  LanguageModelV2StreamPart,
-  LanguageModelV2FilePart,
-  UnsupportedFunctionalityError,
-  LanguageModelV2FinishReason,
-  LanguageModelV2TextPart,
-  LanguageModelV2File,
-} from '@ai-sdk/provider';
-import { convertAsyncIteratorToReadableStream, generateId, IdGenerator } from '@ai-sdk/provider-utils';
+  type LanguageModelV2,
+  type LanguageModelV2CallOptions,
+  type LanguageModelV2CallWarning,
+  type LanguageModelV2Content,
+  type LanguageModelV2File,
+  type LanguageModelV2FilePart,
+  type LanguageModelV2FinishReason,
+  type LanguageModelV2Prompt,
+  type LanguageModelV2StreamPart,
+  type LanguageModelV2TextPart,
+} from "@ai-sdk/provider";
+import {
+  convertAsyncIteratorToReadableStream,
+  generateId,
+  type IdGenerator,
+} from "@ai-sdk/provider-utils";
 
-type A2AStreamEventData = Task | Message | TaskStatusUpdateEvent | TaskArtifactUpdateEvent;
+type A2AStreamEventData =
+  | Task
+  | Message
+  | TaskStatusUpdateEvent
+  | TaskArtifactUpdateEvent;
 
-export type A2aChatSettings = object
+export type A2aChatSettings = object;
 
 export type A2aChatConfig = {
   readonly provider: string;
   readonly generateId?: IdGenerator;
-}
+  readonly executableTools?: Record<
+    string,
+    { execute: (args: unknown, options: unknown) => Promise<unknown> }
+  >;
+};
 
-export function mapFinishReason(event: TaskStatusUpdateEvent): LanguageModelV2FinishReason {
+export function mapFinishReason(event: {
+  status: { state: string };
+}): LanguageModelV2FinishReason {
   if (event.status.state === "completed") {
-    return 'stop';
+    return "stop";
   }
 
   if (event.status.state === "input-required") {
-    return 'stop';
+    return "tool-calls";
   }
 
   if (event.status.state === "auth-required") {
-    return 'error';
+    return "error";
   }
 
   if (event.status.state === "failed") {
-    return 'error';
+    return "error";
   }
 
   if (event.status.state === "canceled") {
-    return 'other';
+    return "other";
   }
 
   if (event.status.state === "rejected") {
-    return 'error';
+    return "error";
   }
 
   if (event.status.state === "submitted") {
-    return 'stop';
+    return "stop";
   }
 
   if (event.status.state === "unknown") {
-    return 'unknown';
+    return "unknown";
   }
 
   if (event.status.state === "working") {
-    return 'unknown';
+    return "unknown";
   }
 
-  return 'unknown';
+  return "unknown";
 }
 
 export function getResponseMetadata(event: A2AStreamEventData) {
@@ -66,51 +93,63 @@ export function getResponseMetadata(event: A2AStreamEventData) {
     return {
       id: event.id,
       modelId: undefined,
-      timestamp: event.status.timestamp ? new Date(event.status.timestamp) : undefined
-    }
+      timestamp: event.status.timestamp
+        ? new Date(event.status.timestamp)
+        : undefined,
+    };
   }
   if (event.kind === "message") {
     return {
       id: event.messageId,
       modelId: undefined,
-      timestamp: undefined
-    }
+      timestamp: undefined,
+    };
   }
 
   if (event.kind === "status-update") {
     return {
       id: event.taskId,
       modelId: undefined,
-      timestamp: event.status.timestamp ? new Date(event.status.timestamp) : undefined
-    }
+      timestamp: event.status.timestamp
+        ? new Date(event.status.timestamp)
+        : undefined,
+    };
   }
 
   if (event.kind === "artifact-update") {
     return {
       id: event.taskId,
       modelId: undefined,
-      timestamp: undefined
-    }
+      timestamp: undefined,
+    };
   }
 
-  console.log('Unknown event kind to get getResponseMetadata', event);
+  console.warn("Unknown event kind to get getResponseMetadata", event);
 
-  return {
-  }
+  return {};
 }
 
-function isErrorResponse(
-  response: SendMessageResponse
-): boolean {
-  return 'error' in response;
+function isErrorResponse(response: SendMessageResponse): boolean {
+  return "error" in response;
 }
 
-class A2aChatLanguageModel implements LanguageModelV2 {
-  readonly specificationVersion = 'v2';
+export class A2aChatLanguageModel implements LanguageModelV2 {
+  readonly specificationVersion = "v2";
   readonly provider: string;
   readonly modelId: string;
+  readonly supportsToolCalls = true;
+  readonly supportedUrls = {};
   private readonly config: A2aChatConfig;
-
+  public static toolCallToTaskMap = new Map<string, string>();
+  private static taskStates = new Map<
+    string,
+    {
+      activeTextIds: Set<string>;
+      finalizedTextIds: Set<string>;
+      sentTextById: Map<string, string>;
+      sentToolCallIds: Set<string>;
+    }
+  >();
 
   constructor(
     modelId: string,
@@ -123,424 +162,724 @@ class A2aChatLanguageModel implements LanguageModelV2 {
     // Initialize with settings and config
   }
 
+  async getClient(): Promise<A2AClient> {
+    return A2AClient.fromCardUrl(this.modelId);
+  }
+
   // Convert AI SDK prompt to provider format
   private getArgs(options: LanguageModelV2CallOptions) {
     const warnings: LanguageModelV2CallWarning[] = [];
 
     // Map messages to provider format
-    const messages = this.convertToProviderMessages(options.prompt);
+    const { messages, systemInstructions } = this.convertToProviderMessages(
+      options.prompt,
+    );
 
-    if (options.tools) {
-      throw new UnsupportedFunctionalityError({
-        functionality: "tools",
-        message: "We don't support tools, yet."
-      });
-    }
-
-    const tools = undefined;
+    const tools = options.tools?.map(tool => {
+      if (tool.type === "function") {
+        const functionTool = tool;
+        return {
+          type: "function",
+          name: functionTool.name,
+          description: functionTool.description,
+          parameters: functionTool.inputSchema,
+        };
+      }
+      return tool;
+    });
 
     const body = {
       model: this.modelId,
       messages,
+      systemInstructions,
       temperature: options.temperature,
       max_tokens: options.maxOutputTokens,
       stop: options.stopSequences,
-      tools
+      tools,
     };
 
     return { args: body, warnings };
   }
 
-  async doGenerate(
-    options: Parameters<LanguageModelV2['doGenerate']>[0],
-  ): Promise<Awaited<ReturnType<LanguageModelV2['doGenerate']>>> {
-    const { args, warnings } = this.getArgs(options);
-
-    const client = await A2AClient.fromCardUrl(this.modelId);
-    const card = await client.getAgentCard();
-    console.log('card', card)
-    console.log('args', args)
-
-    if (args.messages.length < 1) {
-      throw new Error('Cannot handle zero messages!');
-    }
-
-    const message = args.messages[args.messages.length - 1];
-
-    const sendParams: MessageSendParams = {
-      message,
-      configuration: {
-        blocking: true,
-        acceptedOutputModes: ['text/plain']
-      }
-    };
-
-    if (options.providerOptions?.a2a?.contextId) {
-      sendParams.message.contextId = options.providerOptions?.a2a?.contextId as string;
-    }
-
-    console.log('sendParams', sendParams.message.parts)
-
-    const sendResponse: SendMessageResponse = await client.sendMessage(sendParams);
-
-    if (isErrorResponse(sendResponse)) {
-      throw new Error("Error sending message:" + (sendResponse as { error: { message: string } }).error.message);
-    }
-
-    // On success, the result can be a Task or a Message. Check which one it is.
-    const response = (sendResponse as SendMessageSuccessResponse).result;
-
-    // Convert provider response to AI SDK format
-    const content: LanguageModelV2Content[] = this.convertProviderResponseToContent(response);
-
-    return {
-      content,
-      finishReason: "stop", // this.mapFinishReason(response.choices[0].finish_reason),
-      usage: {
-        inputTokens: undefined, // response.usage?.prompt_tokens,
-        outputTokens: undefined, // response.usage?.completion_tokens,
-        totalTokens: undefined, // response.usage?.total_tokens,
-      },
-      request: { body: args },
-      response: { body: response },
-      warnings,
-    };
-  }
-
-  async doStream(
-    options: Parameters<LanguageModelV2['doStream']>[0],
-  ): Promise<Awaited<ReturnType<LanguageModelV2['doStream']>>> {
-    const { args, warnings } = this.getArgs(options);
-
-    const client = await A2AClient.fromCardUrl(this.modelId);
-    const card = await client.getAgentCard();
-    console.log('card', card)
-
-    if (args.messages.length < 1) {
-      throw new Error('Cannot handle less then one message!');
-    }
-
-
-
+  private prepareMessage(
+    options: LanguageModelV2CallOptions,
+    args: ReturnType<typeof this.getArgs>["args"],
+  ): Message {
     const message = args.messages[args.messages.length - 1];
 
     if (options.providerOptions?.a2a?.contextId) {
       message.contextId = options.providerOptions?.a2a?.contextId as string;
     }
 
-    try {
-      console.log(`\n--- Starting streaming task for message ${message.messageId} ---`);
+    // Pass tools and instructions in metadata for backend consumption
+    message.metadata = {
+      ...(message.metadata || {}),
+      tools: args.tools,
+      instructions:
+        [args.systemInstructions, options.providerOptions?.a2a?.instructions]
+          .filter(Boolean)
+          .join("\n") || undefined,
+    };
 
-      // Construct the `MessageSendParams` object.
-      const streamParams: MessageSendParams = {
-        message
-      };
+    return message;
+  }
 
-      console.log('sendMessageStream');
-      const clientCard = await client.getAgentCard();
+  async doGenerate(
+    options: Parameters<LanguageModelV2["doGenerate"]>[0],
+  ): Promise<Awaited<ReturnType<LanguageModelV2["doGenerate"]>>> {
+    const { args, warnings } = this.getArgs(options);
 
-      let simulatedStream = null;
+    const client = await A2AClient.fromCardUrl(this.modelId);
+    if (args.messages.length < 1) {
+      throw new Error("Cannot handle zero messages!");
+    }
 
-      if (!clientCard.capabilities.streaming) {
-        const nonStreamingResponse = await client.sendMessage(streamParams);
+    const message = this.prepareMessage(options, args);
 
-        if ("result" in nonStreamingResponse) {
-          // task or message
-          simulatedStream = new ReadableStream<A2AStreamEventData>({
-            start(controller) {
-              controller.enqueue(nonStreamingResponse.result);
-              controller.close();
-            },
-          });
+    const sendParams: MessageSendParams = {
+      message,
+      configuration: {
+        blocking: true,
+        acceptedOutputModes: ["text/plain", "task-status"],
+      },
+    };
+
+    const sendResponse: SendMessageResponse =
+      await client.sendMessage(sendParams);
+
+    if (isErrorResponse(sendResponse)) {
+      throw new Error(
+        "Error sending message:" +
+          (sendResponse as { error: { message: string } }).error.message,
+      );
+    }
+
+    const response = (sendResponse as SendMessageSuccessResponse).result;
+
+    const promptAssistantContents = new Set<string>();
+    const promptToolCallIds = new Set<string>();
+
+    options.prompt.forEach(m => {
+      if (m.role === "assistant") {
+        m.content.forEach(p => {
+          if (p.type === "text") {
+            promptAssistantContents.add(p.text.trim());
+          } else if (p.type === "tool-call") {
+            promptToolCallIds.add(p.toolCallId);
+          }
+        });
+      }
+    });
+
+    const content: LanguageModelV2Content[] =
+      this.convertProviderResponseToContent(response);
+
+    const taskId = response.kind === "task" ? response.id : response.taskId;
+    if (taskId) {
+      content.forEach(part => {
+        if (part.type === "tool-call") {
+          A2aChatLanguageModel.toolCallToTaskMap.set(part.toolCallId, taskId);
         }
+      });
+    }
 
-        if ("error" in nonStreamingResponse) {
-          // FIXME: error
-        }
+    return {
+      content,
+      finishReason:
+        response.kind === "task"
+          ? mapFinishReason(response)
+          : content.some(p => p.type === "tool-call")
+            ? "tool-calls"
+            : "stop",
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+      },
+      request: { body: args },
+      response: {
+        id: response.kind === "task" ? response.id : response.messageId,
+        body: response,
+      },
+      warnings,
+    };
+  }
+
+  async doStream(
+    options: Parameters<LanguageModelV2["doStream"]>[0],
+  ): Promise<Awaited<ReturnType<LanguageModelV2["doStream"]>>> {
+    const { args, warnings } = this.getArgs(options);
+    const client = await A2AClient.fromCardUrl(this.modelId);
+    if (args.messages.length < 1) {
+      throw new Error("Cannot handle less then one message!");
+    }
+
+    const message = this.prepareMessage(options, args);
+
+    const streamParams: MessageSendParams = {
+      message,
+    };
+
+    const clientCard = await client.getAgentCard();
+    const promptMessageIds = new Set<string>();
+    const promptAssistantContents = new Set<string>();
+    const promptToolCallIds = new Set<string>();
+    for (const m of options.prompt) {
+      const messageWithId = m as { id?: unknown };
+      if (typeof messageWithId.id === "string") {
+        promptMessageIds.add(messageWithId.id);
+      }
+      if (m.role === "assistant") {
+        m.content.forEach(p => {
+          if (p.type === "text") {
+            promptAssistantContents.add(p.text.trim());
+          } else if (p.type === "tool-call") {
+            promptToolCallIds.add(p.toolCallId);
+          }
+        });
+      }
+    }
+
+    let simulatedStream: ReadableStream<A2AStreamEventData> | null = null;
+
+    if (!clientCard.capabilities.streaming) {
+      const nonStreamingResponse = await client.sendMessage(streamParams);
+
+      if ("result" in nonStreamingResponse) {
+        simulatedStream = new ReadableStream<A2AStreamEventData>({
+          start(controller) {
+            controller.enqueue(nonStreamingResponse.result);
+            controller.close();
+          },
+        });
       }
 
-      // Use the `sendMessageStream` method.
-      const response = client.sendMessageStream(streamParams);
-      let currentTaskId: string | undefined;
-      let isFirstChunk = true;
-      const activeTextIds = new Set<string>();
-      let finishReason: LanguageModelV2FinishReason = 'unknown';
+      if ("error" in nonStreamingResponse) {
+        // Handle error
+      }
+    }
 
-      const enqueueNonTextParts = (controller: TransformStreamDefaultController<LanguageModelV2StreamPart>, parts: Part[]) => {
-        const nonTextContentParts = parts.filter((part) => part.kind !== "text");
+    const response = client.sendMessageStream(streamParams);
+    let currentTaskId: string | undefined = message.taskId;
+    let isFirstChunk = true;
+    let activeTextIds = new Set<string>();
+    let finalizedTextIds = new Set<string>();
+    let sentTextById = new Map<string, string>();
+    let sentToolCallIds = new Set<string>();
+    let finishReason: LanguageModelV2FinishReason = "unknown";
+    let streamStateIsSynced = false;
 
-        for (const part of nonTextContentParts) {
-          if (part.kind === "file") {
-            if ("bytes" in part.file) {
-              controller.enqueue({
-                type: "file",
-                data: part.file.bytes,
-                mediaType: part.file.mimeType as string
-              })
-            }
-            if ("uri" in part.file) {
-              // FIXME: missing handling for part.file.uri!
-            }
-          }
-          // FIXME: missing part.kind === "data"
-        }
-      };
+    const enqueueNonTextParts = (
+      controller: TransformStreamDefaultController<LanguageModelV2StreamPart>,
+      parts: Part[],
+    ) => {
+      const nonTextContentParts = parts.filter(part => part.kind !== "text");
 
-      const enqueueTextParts = (controller: TransformStreamDefaultController<LanguageModelV2StreamPart>, parts: Part[], id: string, lastChunk: boolean) => {
-        const textContentParts = parts.filter((part) => part.kind === "text");
-
-        if (textContentParts.length > 0) {
-          if (!activeTextIds.has(id)) {
-            controller.enqueue({ type: 'text-start', id });
-            activeTextIds.add(id);
-          }
-
-          const textContent = parts.filter((part) => part.kind === "text").map((part) => {
-            return (part).text;
-          }).join(' ');
-
-          controller.enqueue({
-            type: 'text-delta',
-            id,
-            delta: textContent,
-          });
-
-          if (lastChunk) {
+      for (const part of nonTextContentParts) {
+        if (part.kind === "file") {
+          if ("bytes" in part.file) {
             controller.enqueue({
-              type: 'text-end',
-              id,
+              type: "file",
+              data: part.file.bytes,
+              mediaType: part.file.mimeType as string,
             });
-            activeTextIds.delete(id);
+          }
+        }
+
+        if (part.kind === "data") {
+          const data = part.data;
+          if (data?.type === "tool-call") {
+            const toolCallId = (data.toolCallId ||
+              `tc-${generateId()}`) as string;
+            if (currentTaskId) {
+              A2aChatLanguageModel.toolCallToTaskMap.set(
+                toolCallId,
+                currentTaskId,
+              );
+            }
+
+            if (sentToolCallIds.has(toolCallId) || promptToolCallIds.has(toolCallId)) {
+              continue;
+            }
+            sentToolCallIds.add(toolCallId);
+
+            const toolArgs = data.args
+              ? typeof data.args === "string"
+                ? data.args
+                : JSON.stringify(data.args)
+              : "{}";
+
+            const toolCallChunk = {
+              type: "tool-call" as const,
+              toolCallId: toolCallId,
+              toolName: data.toolName as string,
+              input: toolArgs,
+            };
+
+            controller.enqueue(toolCallChunk);
+            finishReason = "tool-calls";
           }
         }
       }
+    };
 
-      const enqueueParts = (controller: TransformStreamDefaultController<LanguageModelV2StreamPart>, parts: Part[], id: string, lastChunk: boolean) => {
-        enqueueNonTextParts(controller, parts);
-        enqueueTextParts(controller, parts, id, lastChunk);
+    const enqueueTextParts = (
+      controller: TransformStreamDefaultController<LanguageModelV2StreamPart>,
+      parts: Part[],
+      id: string,
+      isFinal: boolean,
+    ) => {
+      const textContentParts = parts.filter(
+        (part): part is TextPart => part.kind === "text",
+      );
+
+      if (textContentParts.length > 0) {
+        const textContent = textContentParts.map(part => part.text).join(" ");
+
+        const previouslySent = sentTextById.get(id) || "";
+
+        if (!activeTextIds.has(id)) {
+          if (finalizedTextIds.has(id) && textContent === previouslySent) {
+            return;
+          }
+          controller.enqueue({ type: "text-start", id });
+          activeTextIds.add(id);
+        }
+
+        if (textContent !== previouslySent) {
+          const currentPreviouslySent = sentTextById.get(id) || "";
+          let delta = "";
+          if (textContent.startsWith(currentPreviouslySent)) {
+            delta = textContent.slice(currentPreviouslySent.length);
+          } else if (currentPreviouslySent.startsWith(textContent)) {
+            return;
+          } else {
+            delta = textContent;
+          }
+
+          if (delta.length > 0) {
+            controller.enqueue({
+              type: "text-delta",
+              id: id as string,
+              delta,
+            });
+            sentTextById.set(id as string, textContent);
+          }
+        }
+
+        if (isFinal) {
+          controller.enqueue({
+            type: "text-end",
+            id,
+          });
+          activeTextIds.delete(id);
+          finalizedTextIds.add(id);
+        }
       }
+    };
 
-      return {
-        stream: (simulatedStream || convertAsyncIteratorToReadableStream(response)).pipeThrough(
-          new TransformStream<
-            A2AStreamEventData,
-            LanguageModelV2StreamPart
-          >({
-            start(controller) {
-              controller.enqueue({ type: 'stream-start', warnings });
-            },
+    const enqueueParts = (
+      controller: TransformStreamDefaultController<LanguageModelV2StreamPart>,
+      parts: Part[],
+      id: string,
+      isFinal: boolean,
+    ) => {
+      if (promptMessageIds.has(id)) {
+        return;
+      }
+      enqueueNonTextParts(controller, parts);
+      enqueueTextParts(controller, parts, id, isFinal);
+    };
 
-            transform(event, controller) {
-              console.log('found event', event);
-              // Emit raw chunk if requested (before anything else)
-              if (options.includeRawChunks) {
-                controller.enqueue({ type: 'raw', rawValue: event });
+    return {
+      stream: (
+        simulatedStream || convertAsyncIteratorToReadableStream(response)
+      ).pipeThrough(
+        new TransformStream<A2AStreamEventData, LanguageModelV2StreamPart>({
+          start(controller) {
+            controller.enqueue({ type: "stream-start", warnings });
+          },
+
+          transform(event, controller) {
+            if (options.includeRawChunks) {
+              controller.enqueue({ type: "raw", rawValue: event });
+            }
+
+            if (isFirstChunk) {
+              isFirstChunk = false;
+
+              controller.enqueue({
+                type: "response-metadata",
+                ...getResponseMetadata(event),
+              });
+            }
+
+            if (event.kind === "status-update") {
+              if (event.taskId) currentTaskId = event.taskId;
+
+              if (event.status.message && event.status.message.parts) {
+                enqueueParts(
+                  controller,
+                  event.status.message.parts,
+                  event.status.message.messageId,
+                  !!event.final,
+                );
               }
 
-              //if (!event.success) {
-              //  controller.enqueue({ type: 'error', error: event.error });
-              //  return;
-              //}
+              if (event.final) {
+                finishReason = mapFinishReason(event);
+              }
+            } else if (event.kind === "artifact-update") {
+              event.artifact.parts.forEach(() => {
+                // Process parts
+              });
+
+              enqueueParts(
+                controller,
+                event.artifact.parts,
+                event.artifact.artifactId,
+                event.lastChunk as boolean,
+              );
+            } else {
+              if (event.kind === "task") {
+                if (event.id) currentTaskId = event.id;
+              }
 
               if (isFirstChunk) {
                 isFirstChunk = false;
-
                 controller.enqueue({
-                  type: 'response-metadata',
+                  type: "response-metadata",
                   ...getResponseMetadata(event),
                 });
               }
 
-              // Differentiate subsequent stream events.
-              if (event.kind === 'status-update') {
-                console.log(
-                  `[${event.taskId}] Status Update: ${event.status.state}
-                  }`
-                );
-                if (event.final) {
-                  console.log(`[${event.taskId}] Stream marked as final.`);
-                  finishReason = mapFinishReason(event)
-                }
-              } else if (event.kind === 'artifact-update') {
-                // Use artifact.name or artifact.artifactId for identification
-                console.log(
-                  `[${event.taskId}] Artifact Update: ${event.artifact.name ?? event.artifact.artifactId
-                  } - Part Count: ${event.artifact.parts.length}`
-                );
+              if (currentTaskId && !streamStateIsSynced) {
+                const globalState =
+                  A2aChatLanguageModel.taskStates.get(currentTaskId);
+                if (globalState) {
+                  activeTextIds.forEach(id =>
+                    globalState.activeTextIds.add(id),
+                  );
+                  sentTextById.forEach((v, k) =>
+                    globalState.sentTextById.set(k, v),
+                  );
+                  sentToolCallIds.forEach(id =>
+                    globalState.sentToolCallIds.add(id),
+                  );
+                  finalizedTextIds.forEach(id =>
+                    globalState.finalizedTextIds.add(id),
+                  );
 
-                event.artifact.parts.forEach((part) => {
-                  console.log('  o ' + JSON.stringify(part));
-                })
-
-                enqueueParts(controller, event.artifact.parts, event.artifact.artifactId, event.lastChunk as boolean);
-              } else {
-                if (event.kind === "task") {
-                  console.log(`[${currentTaskId}] Task created. Status: ${event.status.state}`);
-                }
-
-                console.log('event', event);
-                // This could be a direct Message response if the agent doesn't create a task.
-                if (isFirstChunk) {
-                  isFirstChunk = false;
-                  controller.enqueue({
-                    type: 'response-metadata',
-                    ...getResponseMetadata(event),
+                  activeTextIds = globalState.activeTextIds;
+                  sentTextById = globalState.sentTextById;
+                  sentToolCallIds = globalState.sentToolCallIds;
+                  finalizedTextIds = globalState.finalizedTextIds;
+                  streamStateIsSynced = true;
+                } else {
+                  A2aChatLanguageModel.taskStates.set(currentTaskId, {
+                    activeTextIds,
+                    finalizedTextIds,
+                    sentTextById,
+                    sentToolCallIds,
                   });
+                  streamStateIsSynced = true;
                 }
-
-                if (event.kind === "task" && event.status.message) {
-                  enqueueParts(controller, event.status.message.parts, event.status.message.messageId, true);
-                }
-                if (event.kind === "task" && event.artifacts) {
-                  if (event.artifacts) {
-                    for (const artifact of event.artifacts) {
-                      enqueueParts(controller, artifact.parts, artifact.artifactId, true);
-                    }
-                  }
-                }
-
-                if (event.kind === "message") {
-                  enqueueParts(controller, event.parts, event.messageId, true);
-                }
-
-                finishReason = 'stop';
               }
-            },
 
-            flush(controller) {
-              activeTextIds.forEach((activeTextId) => {
-                controller.enqueue({ type: 'text-end', id: activeTextId });
-              })
+              if (event.kind === "task" && event.status.message) {
+                enqueueParts(
+                  controller,
+                  event.status.message.parts,
+                  event.status.message.messageId,
+                  false,
+                );
+              }
+              if (event.kind === "task" && event.artifacts) {
+                for (const artifact of event.artifacts) {
+                  enqueueParts(
+                    controller,
+                    artifact.parts,
+                    artifact.artifactId,
+                    true,
+                  );
+                }
+              }
 
-              controller.enqueue({
-                type: 'finish',
-                finishReason,
-                usage: {
-                  inputTokens: undefined,
-                  outputTokens: undefined,
-                  totalTokens: undefined,
-                },
-              });
-            },
-          }),
-        ),
-      };
-    } catch (error) {
-      throw new Error(`Error during streaming for message ${message.messageId}:` + error);
-    }
+              if (event.kind === "message") {
+                enqueueParts(controller, event.parts, event.messageId, true);
+              }
+
+              if (event.kind === "task") {
+                const taskFinishReason = mapFinishReason(
+                  event as unknown as TaskStatusUpdateEvent,
+                );
+                if (taskFinishReason !== "unknown") {
+                  finishReason = taskFinishReason;
+                }
+              }
+
+              if (finishReason === "unknown") {
+                finishReason = "stop";
+              }
+            }
+          },
+
+          flush(controller) {
+            activeTextIds.forEach(activeTextId => {
+              controller.enqueue({ type: "text-end", id: activeTextId });
+            });
+
+            controller.enqueue({
+              type: "finish",
+              finishReason,
+              usage: {
+                inputTokens: Number.NaN,
+                outputTokens: Number.NaN,
+                totalTokens: Number.NaN,
+              },
+            });
+          },
+        }),
+      ),
+    };
   }
 
-  private convertToProviderMessages(prompt: LanguageModelV2Prompt): Message[] {
-    return prompt.filter((message) => message.role === "assistant" || message.role === "user").map((message) => {
-      return {
-        role: message.role === 'assistant' ? 'agent' : 'user',
-        kind: "message",
-        messageId: generateId(),
-        parts: message.content.map((part) => {
-          if (part.type === "text") {
-            return { kind: 'text', text: part.text } as TextPart;
+  private convertToProviderMessages(prompt: LanguageModelV2Prompt): {
+    messages: Message[];
+    systemInstructions?: string;
+  } {
+    let systemInstructions: string | undefined;
+
+    const messages = prompt
+      .filter(message => {
+        if (message.role === "system") {
+          if (typeof message.content === "string") {
+            systemInstructions =
+              (systemInstructions ? systemInstructions + "\n" : "") +
+              message.content;
           }
-          if (part.type === "file") {
-            return this.convertFileToProviderPart(part);
+          return false;
+        }
+        return (
+          message.role === "assistant" ||
+          message.role === "user" ||
+          message.role === "tool"
+        );
+      })
+      .map(message => {
+        const role = message.role === "assistant" ? "agent" : "user";
+        const parts: Part[] = [];
+
+        if (typeof message.content === "string") {
+          parts.push({ kind: "text", text: message.content });
+        } else if (Array.isArray(message.content)) {
+          for (const part of message.content) {
+            if (part.type === "text") {
+              parts.push({ kind: "text", text: part.text });
+            } else if (part.type === "file") {
+              parts.push(this.convertFileToProviderPart(part));
+            } else if (part.type === "tool-call") {
+              parts.push({
+                kind: "data",
+                data: {
+                  type: "tool-call",
+                  toolCallId: part.toolCallId,
+                  toolName: part.toolName,
+                  args: part.input,
+                },
+              });
+            } else if (part.type === "tool-result") {
+              let resultValue: unknown = "";
+
+              if (part.output.type === "text" || part.output.type === "json") {
+                resultValue = part.output.value;
+              } else if (part.output.type === "error-text" || part.output.type === "error-json") {
+                const errorValue = part.output.value as { message?: string } | null | undefined;
+                resultValue = `Error executing tool: ${
+                  errorValue?.message || part.output.value || "Unknown error"
+                }`;
+              }
+
+              parts.push({
+                kind: "data",
+                data: {
+                  type: "tool-result",
+                  toolCallId: part.toolCallId,
+                  toolName: part.toolName,
+                  result: typeof resultValue === "string"
+                      ? resultValue
+                      : JSON.stringify(resultValue),
+                },
+              });
+            }
           }
-          throw new Error(`Unsupported part type: ${part.type}`);
-        }),
-      };
-    });
-  };
+        }
+
+        const providerMessage = {
+          role,
+          kind: "message" as const,
+          messageId:
+            "id" in message && typeof message.id === "string"
+              ? message.id
+              : generateId(),
+          parts,
+        } as Message;
+
+        if (role === "user") {
+          for (const p of parts) {
+            if (p.kind === "data" && p.data?.type === "tool-result") {
+              const toolCallId = p.data?.toolCallId as string;
+              if (toolCallId) {
+                const taskId =
+                  A2aChatLanguageModel.toolCallToTaskMap.get(toolCallId);
+                if (taskId) {
+                  providerMessage.taskId = taskId;
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        return providerMessage;
+      }) as Message[];
+
+    return { messages, systemInstructions };
+  }
 
   private convertProviderPartToContent(part: Part): LanguageModelV2Content[] {
     const content: LanguageModelV2Content[] = [];
 
     if (part.kind === "text") {
       content.push({
-        type: 'text',
-        text: part.text
+        type: "text",
+        text: part.text,
       } as LanguageModelV2TextPart);
     }
 
     if (part.kind === "file") {
       if ("bytes" in part.file) {
+        const binaryString = atob(part.file.bytes as string);
+        const bytes = new Uint8Array(binaryString.length);
+        for (let i = 0; i < binaryString.length; i++) {
+          bytes[i] = binaryString.charCodeAt(i);
+        }
+
         content.push({
           type: "file",
           mediaType: part.file.mimeType as string,
-          data: Uint8Array.from(Buffer.from(part.file.bytes, 'base64'))
-        } as LanguageModelV2File)
+          data: bytes,
+        } as LanguageModelV2File);
       } else {
         if ("uri" in part.file) {
           content.push({
             type: "file",
             mediaType: part.file.mimeType as string,
-            data: part.file.uri as string
-          } as LanguageModelV2File)
+            data: part.file.uri as string,
+          } as LanguageModelV2File);
         }
       }
     }
     if (part.kind === "data") {
-      /* FIXME: handle data */
+      const data = part.data;
+      if (data?.type === "tool-call") {
+        content.push({
+          type: "tool-call",
+          toolCallId: data.toolCallId as string,
+          toolName: data.toolName as string,
+          input:
+            typeof data.args === "string"
+              ? data.args
+              : JSON.stringify(data.args),
+        });
+      }
+      if (data?.type === "tool-result") {
+        content.push({
+          type: "tool-result",
+          toolCallId: data.toolCallId as string,
+          toolName: data.toolName as string,
+          result: data.result,
+        });
+      }
     }
 
     return content;
   }
 
-  private convertProviderResponseToContent(response: Task | Message): LanguageModelV2Content[] {
+  private convertProviderResponseToContent(
+    response: Task | Message,
+  ): LanguageModelV2Content[] {
     let content: LanguageModelV2Content[] = [];
 
     if (response.kind === "message") {
-      response.parts.forEach((part) => {
-        content = content.concat(...this.convertProviderPartToContent(part).flat())
+      response.parts.forEach(part => {
+        content = content.concat(
+          ...this.convertProviderPartToContent(part).flat(),
+        );
       });
     }
 
     if (response.kind === "task") {
       if (response.status.message) {
-
-        response.status.message.parts.forEach((part) => {
-          content = content.concat(...this.convertProviderPartToContent(part).flat());
+        response.status.message.parts.forEach(part => {
+          content = content.concat(
+            ...this.convertProviderPartToContent(part).flat(),
+          );
         });
       }
-      response.artifacts?.forEach((artifact) => {
-        artifact.parts.forEach((part) => {
-          content = content.concat(...this.convertProviderPartToContent(part).flat());
-        })
-      })
+      response.artifacts?.forEach(artifact => {
+        artifact.parts.forEach(part => {
+          content = content.concat(
+            ...this.convertProviderPartToContent(part).flat(),
+          );
+        });
+      });
     }
 
     return content;
   }
 
   private convertFileToProviderPart(part: LanguageModelV2FilePart): FilePart {
-    if (part.type !== "file") {
-      throw new UnsupportedFunctionalityError({
-        functionality:
-          'Unsupported file part of type ' + part.type,
-      });
-    }
-
     if (part.data instanceof URL) {
       return {
-        kind: 'file',
+        kind: "file",
         file: {
           mimeType: part.mediaType,
           name: part.filename,
           uri: part.data.toString(),
-        }
+        },
+      };
+    }
+
+    let bytes: string;
+    if (typeof part.data === "string") {
+      // Check if it's a data URL — extract the base64 portion
+      if (part.data.startsWith("data:")) {
+        const commaIndex = part.data.indexOf(",");
+        bytes = commaIndex >= 0 ? part.data.slice(commaIndex + 1) : part.data;
+      } else {
+        bytes = part.data;
       }
+    } else {
+      const data = part.data;
+      const uint8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+
+      // Use loop-based conversion to avoid stack overflow with large files
+      let binary = "";
+      const len = uint8.byteLength;
+      for (let i = 0; i < len; i++) {
+        binary += String.fromCharCode(uint8[i]);
+      }
+      bytes = btoa(binary);
     }
 
     return {
-      kind: 'file',
+      kind: "file",
       file: {
         mimeType: part.mediaType,
         name: part.filename,
-        bytes: Buffer.from(part.data).toString('base64')
-      }
-    }
+        bytes,
+      },
+    };
   }
-
-  readonly supportedUrls: Record<string, RegExp[]> = {
-    '*/*': [/.+/],
-  };
 }
-
-export { A2aChatLanguageModel }
